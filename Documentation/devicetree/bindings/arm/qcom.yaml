@@ -1187,6 +1187,7 @@ properties:
       - items:
           - enum:
               - oneplus,erhai
+              - oneplus,hummer
               - qcom,sm8750-mtp
               - qcom,sm8750-qrd
           - const: qcom,sm8750
