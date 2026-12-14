@@ -48,6 +48,12 @@
 #define DW9761_ID			0xF4
 /* The JD5516W has the DW9719 register layout. */
 #define JD5516W_ID			0xF2
+/*
+ * Unnamed part in the OnePlus 15 front camera module. It has the DW9719
+ * position and status registers but no VCM_FREQ register, and its vendor
+ * driver only ever writes positions to it.
+ */
+#define DW9719_EB_ID			0xEB
 
 #define DW9719_CONTROL			CCI_REG8(2)
 #define DW9719_STANDBY			0x00
@@ -93,6 +99,7 @@
 enum dw9719_model {
 	DW9718S,
 	DW9719,
+	DW9719_EB,
 	DW9761,
 	DW9800K,
 	GT9772,
@@ -171,7 +178,7 @@ static int dw9719_power_up(struct dw9719_device *dw9719, bool detect)
 
 		ret = cci_read(dw9719->regmap, DW9719_INFO, &val, NULL);
 		if (ret < 0)
-			return ret;
+			goto err_regulator_disable;
 
 		switch (val) {
 		case DW9719_ID:
@@ -180,6 +187,9 @@ static int dw9719_power_up(struct dw9719_device *dw9719, bool detect)
 			dw9719->mode_low_bits = 0x00;
 			dw9719->sac_mode = DW9719_DEFAULT_SAC;
 			dw9719->vcm_freq = DW9719_DEFAULT_VCM_FREQ;
+			break;
+		case DW9719_EB_ID:
+			dw9719->model = DW9719_EB;
 			break;
 		case DW9761_ID:
 			dw9719->model = DW9761;
@@ -190,7 +200,8 @@ static int dw9719_power_up(struct dw9719_device *dw9719, bool detect)
 		default:
 			dev_err(dw9719->dev,
 				"Error unknown device id 0x%02llx\n", val);
-			return -ENXIO;
+			ret = -ENXIO;
+			goto err_regulator_disable;
 		}
 
 props:
@@ -247,11 +258,18 @@ props:
 		cci_write(dw9719->regmap, DW9719_MODE, dw9719->mode_low_bits |
 				  (dw9719->sac_mode << DW9719_MODE_SAC_SHIFT), &ret);
 		cci_write(dw9719->regmap, DW9719_VCM_FREQ, dw9719->vcm_freq, &ret);
+		break;
+	case DW9719_EB:
+		break;
 	}
 
 	if (ret)
 		dw9719_power_down(dw9719);
 
+	return ret;
+
+err_regulator_disable:
+	regulator_disable(dw9719->regulator);
 	return ret;
 }
 
@@ -264,7 +282,8 @@ static int dw9719_wait_idle(struct dw9719_device *dw9719)
 	u64 status;
 	int ret, err;
 
-	if (dw9719->model != DW9719 && dw9719->model != DW9761)
+	if (dw9719->model != DW9719 && dw9719->model != DW9719_EB &&
+	    dw9719->model != DW9761)
 		return 0;
 
 	ret = read_poll_timeout(cci_read, err,
@@ -316,21 +335,37 @@ static const struct v4l2_ctrl_ops dw9719_ctrl_ops = {
 	.s_ctrl = dw9719_set_ctrl,
 };
 
-static int dw9719_suspend(struct device *dev)
+/* Move the lens in steps: a sudden jump makes it knock */
+static int dw9719_ramp(struct dw9719_device *dw9719, int from, int to)
 {
-	struct v4l2_subdev *sd = dev_get_drvdata(dev);
-	struct dw9719_device *dw9719 = to_dw9719_device(sd);
+	int val = from;
 	int ret;
-	int val;
 
-	for (val = dw9719->ctrls.focus->val; val >= 0;
-	     val -= DW9719_CTRL_STEPS) {
+	while (val != to) {
+		if (abs(to - val) > DW9719_CTRL_STEPS)
+			val += to > val ? DW9719_CTRL_STEPS : -DW9719_CTRL_STEPS;
+		else
+			val = to;
+
 		ret = dw9719_t_focus_abs(dw9719, val);
 		if (ret)
 			return ret;
 
 		usleep_range(DW9719_CTRL_DELAY_US, DW9719_CTRL_DELAY_US + 10);
 	}
+
+	return 0;
+}
+
+static int dw9719_suspend(struct device *dev)
+{
+	struct v4l2_subdev *sd = dev_get_drvdata(dev);
+	struct dw9719_device *dw9719 = to_dw9719_device(sd);
+	int ret;
+
+	ret = dw9719_ramp(dw9719, dw9719->ctrls.focus->val, 0);
+	if (ret)
+		return ret;
 
 	return dw9719_power_down(dw9719);
 }
@@ -340,22 +375,26 @@ static int dw9719_resume(struct device *dev)
 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
 	struct dw9719_device *dw9719 = to_dw9719_device(sd);
 	int current_focus = dw9719->ctrls.focus->val;
+	u64 pos = 0;
 	int ret;
-	int val;
 
 	ret = dw9719_power_up(dw9719, false);
 	if (ret)
 		return ret;
 
-	/* Step up to and including the saved position. */
-	for (val = current_focus % DW9719_CTRL_STEPS; val <= current_focus;
-	     val += DW9719_CTRL_STEPS) {
-		ret = dw9719_t_focus_abs(dw9719, val);
-		if (ret)
-			goto err_power_down;
-
-		usleep_range(DW9719_CTRL_DELAY_US, DW9719_CTRL_DELAY_US + 10);
+	/*
+	 * The DW9719 class parts leave SHUTDOWN holding the lens mid-travel
+	 * (0x200) by themselves: ramp from there, not from zero.
+	 */
+	if (dw9719->model == DW9719 || dw9719->model == DW9719_EB) {
+		if (cci_read(dw9719->regmap, DW9719_VCM_CURRENT, &pos, NULL) ||
+		    pos > DW9719_MAX_FOCUS_POS)
+			pos = 0;
 	}
+
+	ret = dw9719_ramp(dw9719, pos, current_focus);
+	if (ret)
+		goto err_power_down;
 
 	return 0;
 

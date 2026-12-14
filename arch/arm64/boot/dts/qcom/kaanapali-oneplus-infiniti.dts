@@ -6,7 +6,9 @@
 /dts-v1/;
 
 #include <dt-bindings/input/input.h>
+#include <dt-bindings/media/video-interfaces.h>
 #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
+#include <dt-bindings/thermal/thermal.h>
 
 /*
  * CPU throttle temperature for kaanapali-cpu-cooling.dtsi: 95 °C, at which
@@ -15,11 +17,16 @@
  */
 #define KAANAPALI_CPU_PASSIVE_MC 95000
 #include "kaanapali.dtsi"
+#include "pm8010-kaanapali.dtsi"
 #include "pmh0101.dtsi"
 #include "pmh0104-kaanapali.dtsi"
 #include "pmh0110-kaanapali.dtsi"
 #include "pmih0108-kaanapali.dtsi"
 #include "pmk8850.dtsi"
+
+/* The second PM8010 (SID 13, N_E1) is not fitted */
+/delete-node/ &pm8010_n_e1;
+/delete-node/ &{/thermal-zones/pm8010-n-thermal};
 
 /* Bootloader memory is supplied by the guarded FDT handoff. */
 / {
@@ -87,6 +94,29 @@
 		regulator-boot-on;
 
 		pinctrl-0 = <&panel_vddr_en_active>;
+		pinctrl-names = "default";
+	};
+
+	cam_front_dvdd: regulator-cam-front-dvdd {
+		compatible = "regulator-fixed";
+		regulator-name = "cam_front_dvdd";
+		gpio = <&tlmm 6 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+
+		pinctrl-0 = <&cam_front_dvdd_default>;
+		pinctrl-names = "default";
+	};
+
+	cam_main_avdd1p8: regulator-cam-main-avdd1p8 {
+		compatible = "regulator-fixed";
+		regulator-name = "cam_main_avdd1p8";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		gpio = <&pmh0110_i_e0_gpios 12 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-enable-ramp-delay = <135>;
+
+		pinctrl-0 = <&cam_main_avdd1p8_default>;
 		pinctrl-names = "default";
 	};
 
@@ -185,11 +215,49 @@
 		};
 	};
 
-	pmic-glink {
+	/* Two cells in series; the stock rating, 7300 mAh, counts both. */
+	battery: battery {
+		compatible = "simple-battery";
+		charge-full-design-microamp-hours = <3650000>;
+	};
+
+	/*
+	 * Thermistors at either side of the USB-C connector, on GPIO6 and
+	 * GPIO18 of PMIH0108; a hot connector usually means a damaged cable
+	 * or liquid in the port.
+	 */
+	usb_conn_l_temp: thermal-sensor-usb-conn-l {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&pmk8850_vadc 0x274a>;
+		io-channel-names = "sensor-channel";
+	};
+
+	usb_conn_r_temp: thermal-sensor-usb-conn-r {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&pmk8850_vadc 0x275e>;
+		io-channel-names = "sensor-channel";
+	};
+
+	pmic_glink: pmic-glink {
 		compatible = "oneplus,kaanapali-pmic-glink", "qcom,kaanapali-pmic-glink",
 			     "qcom,pmic-glink";
 		#address-cells = <1>;
 		#size-cells = <0>;
+		#cooling-cells = <2>;
+
+		monitored-battery = <&battery>;
+		oneplus,series-cells = <2>;
+
+		/*
+		 * The stock charger's input budget: 2 A from a wall charger and
+		 * at 9 V. The connector's zones throttle the input in steps and
+		 * then suspend it.
+		 */
+		oneplus,wall-input-limit-microamp = <2000000>;
+		oneplus,pd-9v-input-limit-microamp = <2000000>;
+		oneplus,input-current-limits-microamp = <1500000 900000 500000 0>;
 
 		connector@0 {
 			compatible = "usb-c-connector";
@@ -240,6 +308,89 @@
 			no-map;
 		};
 	};
+
+	/*
+	 * Above 50 C the charger input is throttled down to 500 mA, above
+	 * 60 C it is suspended, and above 70 C the phone shuts down. The
+	 * stock charger cuts at 57 C, or 69 C at a high current.
+	 */
+	thermal-zones {
+		usb-conn-l-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			thermal-sensors = <&usb_conn_l_temp>;
+
+			trips {
+				usb_conn_l_alert: usb-conn-l-alert {
+					temperature = <50000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				usb_conn_l_cut: usb-conn-l-cut {
+					temperature = <60000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				usb-conn-l-critical {
+					temperature = <70000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&usb_conn_l_alert>;
+					cooling-device = <&pmic_glink 0 3>;
+				};
+
+				map1 {
+					trip = <&usb_conn_l_cut>;
+					cooling-device = <&pmic_glink 4 4>;
+				};
+			};
+		};
+
+		usb-conn-r-thermal {
+			polling-delay-passive = <1000>;
+			polling-delay = <1000>;
+			thermal-sensors = <&usb_conn_r_temp>;
+
+			trips {
+				usb_conn_r_alert: usb-conn-r-alert {
+					temperature = <50000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				usb_conn_r_cut: usb-conn-r-cut {
+					temperature = <60000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				usb-conn-r-critical {
+					temperature = <70000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&usb_conn_r_alert>;
+					cooling-device = <&pmic_glink 0 3>;
+				};
+
+				map1 {
+					trip = <&usb_conn_r_cut>;
+					cooling-device = <&pmic_glink 4 4>;
+				};
+			};
+		};
+	};
 };
 
 /* The ADSP firmware's segments span 80 MiB, as the stock carve-out does */
@@ -272,6 +423,13 @@
 						   RPMH_REGULATOR_MODE_AUTO>;
 		};
 
+		vreg_l9b_3p2: ldo9 {
+			regulator-name = "vreg_l9b_3p2";
+			regulator-min-microvolt = <3200000>;
+			regulator-max-microvolt = <3200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
 		vreg_l11b_1p2: ldo11 {
 			regulator-name = "vreg_l11b_1p2";
 			regulator-min-microvolt = <1200000>;
@@ -302,6 +460,14 @@
 						   RPMH_REGULATOR_MODE_AUTO>;
 		};
 
+		/* Ultrawide camera focus motor */
+		vreg_l14b_3p2: ldo14 {
+			regulator-name = "vreg_l14b_3p2";
+			regulator-min-microvolt = <3200000>;
+			regulator-max-microvolt = <3200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
 		vreg_l15b_1p8: ldo15 {
 			regulator-name = "vreg_l15b_1p8";
 			regulator-min-microvolt = <1800000>;
@@ -310,6 +476,14 @@
 			regulator-allow-set-load;
 			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
 						   RPMH_REGULATOR_MODE_AUTO>;
+		};
+
+		/* Telephoto camera focus motor: stock asks 3.3 V, the LDO steps by 8 mV */
+		vreg_l16b_3p3: ldo16 {
+			regulator-name = "vreg_l16b_3p3";
+			regulator-min-microvolt = <3304000>;
+			regulator-max-microvolt = <3304000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
 
 		vreg_l17b_2p5: ldo17 {
@@ -380,6 +554,14 @@
 			regulator-allow-set-load;
 			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
 						   RPMH_REGULATOR_MODE_AUTO>;
+		};
+
+		/* Ultrawide camera DVDD */
+		vreg_l1f_1p2: ldo1 {
+			regulator-name = "vreg_l1f_1p2";
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
 
 		vreg_s7f_1p2: smps7 {
@@ -465,6 +647,102 @@
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
 	};
+
+	regulators-6 {
+		compatible = "qcom,pm8010-rpmh-regulators";
+		qcom,pmic-id = "M_E1";
+
+		/* Telephoto camera DVDD */
+		vreg_l1m_1p0: ldo1 {
+			regulator-name = "vreg_l1m_1p0";
+			regulator-min-microvolt = <1000000>;
+			regulator-max-microvolt = <1000000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* Main camera DVDD: stock asks 1.1 V, the LDO steps by 8 mV */
+		vreg_l2m_1p1: ldo2 {
+			regulator-name = "vreg_l2m_1p1";
+			regulator-min-microvolt = <1104000>;
+			regulator-max-microvolt = <1104000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* Ultrawide and front camera AVDD */
+		vreg_l3m_2p8: ldo3 {
+			regulator-name = "vreg_l3m_2p8";
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* Main camera AVDD */
+		vreg_l4m_2p8: ldo4 {
+			regulator-name = "vreg_l4m_2p8";
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/*
+		 * Camera I/O. The focus motors take their I/O from it as well and
+		 * do not answer without it, which their driver does not know.
+		 */
+		vreg_l5m_1p8: ldo5 {
+			regulator-name = "vreg_l5m_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-always-on;
+		};
+
+		/* Telephoto camera AVDD */
+		vreg_l6m_2p2: ldo6 {
+			regulator-name = "vreg_l6m_2p2";
+			regulator-min-microvolt = <2200000>;
+			regulator-max-microvolt = <2200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* Main and front camera focus motors */
+		vreg_l7m_2p8: ldo7 {
+			regulator-name = "vreg_l7m_2p8";
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+};
+
+&pmih0108_e1 {
+	/*
+	 * The battery current limiting monitor; stock runs it on this PMIC
+	 * and on the PMH0101. Its thresholds stay as the bootloader sets them.
+	 */
+	sensor@4700 {
+		compatible = "qcom,pmih0108-bcl";
+		reg = <0x4700>;
+		interrupts = <0x7 0x47 0x0 IRQ_TYPE_EDGE_RISING>,
+			     <0x7 0x47 0x1 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "max-min",
+				  "critical";
+	};
+};
+
+&pmih0108_e1_gpios {
+	usb_temp_default: usb-temp-default-state {
+		pins = "gpio6", "gpio18";
+		function = "normal";
+		bias-high-impedance;
+	};
+};
+
+&pmih0108_e1_haptics {
+	/* Stock qcom,hv-haptics: vmax 1600 mV, LRA period 7692 us */
+	qcom,vmax-microvolt = <1600000>;
+	qcom,lra-period-us = <7690>;
+
+	status = "okay";
 };
 
 &pmih0108_e1_eusb2_repeater {
@@ -498,6 +776,299 @@
 	phys = <&pmih0108_e1_eusb2_repeater>;
 
 	status = "okay";
+};
+
+&camss {
+	status = "okay";
+};
+
+&camss_csiphy1_in_port {
+	camss_csiphy1_inep: endpoint {
+		data-lanes = <1 2 3 4>;
+		remote-endpoint = <&csiphy1_out_ep>;
+	};
+};
+
+&camss_csiphy3_in_port {
+	camss_csiphy3_inep: endpoint {
+		bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
+		data-lanes = <1 2 3>;
+		remote-endpoint = <&csiphy3_out_ep>;
+	};
+};
+
+&camss_csiphy4_in_port {
+	camss_csiphy4_inep: endpoint {
+		data-lanes = <1 2 3 4>;
+		remote-endpoint = <&csiphy4_out_ep>;
+	};
+};
+
+&camss_csiphy5_in_port {
+	camss_csiphy5_inep: endpoint {
+		bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
+		data-lanes = <1 2 3>;
+		remote-endpoint = <&csiphy5_out_ep>;
+	};
+};
+
+&cci0 {
+	status = "okay";
+};
+
+&cci0_i2c0 {
+	/* The ultrawide's focus motor, read back as a JD5516W */
+	camera_uw_vcm: actuator@c {
+		compatible = "dongwoon,dw9719";
+		reg = <0x0c>;
+		vdd-supply = <&vreg_l14b_3p2>;
+	};
+
+	/* Ultrawide */
+	camera@22 {
+		compatible = "ovti,ov50d40";
+		reg = <0x22>;
+
+		clocks = <&cambistmclkcc CAM_BIST_MCLK_CC_MCLK0_CLK>;
+		assigned-clocks = <&cambistmclkcc CAM_BIST_MCLK_CC_MCLK0_CLK>;
+		assigned-clock-rates = <24000000>;
+
+		reset-gpios = <&pmh0110_g_e0_gpios 13 GPIO_ACTIVE_LOW>;
+
+		avdd-supply = <&vreg_l3m_2p8>;
+		dvdd-supply = <&vreg_l1f_1p2>;
+		dovdd-supply = <&vreg_l5m_1p8>;
+
+		lens-focus = <&camera_uw_vcm>;
+
+		orientation = <1>;
+		rotation = <90>;
+
+		pinctrl-0 = <&cam_mclk0_default>, <&cam_uw_reset_default>;
+		pinctrl-names = "default";
+
+		port {
+			ov50d40_ep: endpoint {
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <951000000>;
+				remote-endpoint = <&csiphy1_in_ep>;
+			};
+		};
+	};
+};
+
+&cci0_i2c1 {
+	/*
+	 * The main camera's focus motor, a DW9827C: stock moves it as an
+	 * AK7375, as the telephoto's.
+	 */
+	camera_main_vcm: actuator@c {
+		compatible = "asahi-kasei,ak7375";
+		reg = <0x0c>;
+		vdd-supply = <&vreg_l7m_2p8>;
+		vio-supply = <&vreg_l5m_1p8>;
+	};
+
+	/* The main camera module's calibration data */
+	eeprom@50 {
+		compatible = "atmel,24c256";
+		reg = <0x50>;
+		vcc-supply = <&vreg_l5m_1p8>;
+		read-only;
+
+		nvmem-layout {
+			compatible = "fixed-layout";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			camera_main_qsc: qsc@2210 {
+				reg = <0x2210 0xc00>;
+			};
+		};
+	};
+
+	/* Main */
+	camera@1a {
+		compatible = "sony,imx906";
+		reg = <0x1a>;
+
+		clocks = <&cambistmclkcc CAM_BIST_MCLK_CC_MCLK1_CLK>;
+		assigned-clocks = <&cambistmclkcc CAM_BIST_MCLK_CC_MCLK1_CLK>;
+		assigned-clock-rates = <19200000>;
+
+		reset-gpios = <&pmh0110_g_e0_gpios 14 GPIO_ACTIVE_LOW>;
+
+		dovdd-supply = <&vreg_l5m_1p8>;
+		avdd-supply = <&vreg_l4m_2p8>;
+		avdd1p8-supply = <&cam_main_avdd1p8>;
+		dvdd-supply = <&vreg_l2m_1p1>;
+
+		lens-focus = <&camera_main_vcm>;
+
+		nvmem-cells = <&camera_main_qsc>;
+		nvmem-cell-names = "qsc";
+
+		orientation = <1>;
+		rotation = <270>;
+
+		pinctrl-0 = <&cam_mclk1_default>, <&cam_main_reset_default>;
+		pinctrl-names = "default";
+
+		port {
+			imx906_ep: endpoint {
+				bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
+				data-lanes = <1 2 3>;
+				link-frequencies = /bits/ 64 <1634400000 1020000000 1434000000
+							      798600000>;
+				remote-endpoint = <&csiphy5_in_ep>;
+			};
+		};
+	};
+};
+
+/* GPIO160, CCI1's second master, resets the bottom amplifier here */
+&cci1 {
+	pinctrl-0 = <&cci1_i2c0_default>;
+	pinctrl-1 = <&cci1_i2c0_sleep>;
+
+	status = "okay";
+};
+
+&cci1_i2c0 {
+	/*
+	 * The telephoto's focus motor, a DW9827C: stock moves it as an AK7375,
+	 * a 12-bit position in register 0 and standby in register 2.
+	 */
+	camera_tele_vcm: actuator@f {
+		compatible = "asahi-kasei,ak7375";
+		reg = <0x0f>;
+		vdd-supply = <&vreg_l16b_3p3>;
+		vio-supply = <&vreg_l5m_1p8>;
+	};
+
+	/* Telephoto */
+	camera@2d {
+		compatible = "samsung,s5kjn5";
+		reg = <0x2d>;
+
+		clocks = <&cambistmclkcc CAM_BIST_MCLK_CC_MCLK3_CLK>;
+		assigned-clocks = <&cambistmclkcc CAM_BIST_MCLK_CC_MCLK3_CLK>;
+		assigned-clock-rates = <19200000>;
+
+		reset-gpios = <&pmh0110_i_e0_gpios 11 GPIO_ACTIVE_LOW>;
+
+		vddio-supply = <&vreg_l5m_1p8>;
+		vddd-supply = <&vreg_l1m_1p0>;
+		vdda-supply = <&vreg_l6m_2p2>;
+		afvdd-supply = <&vreg_l16b_3p3>;
+
+		lens-focus = <&camera_tele_vcm>;
+
+		orientation = <1>;
+		rotation = <270>;
+
+		pinctrl-0 = <&cam_mclk3_default>, <&cam_tele_reset_default>;
+		pinctrl-names = "default";
+
+		port {
+			s5kjn5_ep: endpoint {
+				bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
+				data-lanes = <1 2 3>;
+				link-frequencies = /bits/ 64 <998400000>;
+				remote-endpoint = <&csiphy3_in_ep>;
+			};
+		};
+	};
+};
+
+&cci1_i2c1 {
+	status = "disabled";
+};
+
+&csiphy1 {
+	vdda-0p9-supply = <&vreg_l3i_0p8>;
+	vdda-1p2-supply = <&vreg_l1d_1p2>;
+
+	status = "okay";
+};
+
+&csiphy1_in_port {
+	csiphy1_in_ep: endpoint {
+		bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
+		clock-lanes = <0>;
+		data-lanes = <1 2 3 4>;
+		remote-endpoint = <&ov50d40_ep>;
+	};
+};
+
+&csiphy1_out_port {
+	csiphy1_out_ep: endpoint {
+		remote-endpoint = <&camss_csiphy1_inep>;
+	};
+};
+
+&csiphy3 {
+	vdda-0p9-supply = <&vreg_l3i_0p8>;
+	vdda-1p2-supply = <&vreg_l1d_1p2>;
+
+	status = "okay";
+};
+
+&csiphy3_in_port {
+	csiphy3_in_ep: endpoint {
+		bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
+		data-lanes = <1 2 3>;
+		remote-endpoint = <&s5kjn5_ep>;
+	};
+};
+
+&csiphy3_out_port {
+	csiphy3_out_ep: endpoint {
+		remote-endpoint = <&camss_csiphy3_inep>;
+	};
+};
+
+&csiphy4 {
+	vdda-0p9-supply = <&vreg_l3d_0p8>;
+	vdda-1p2-supply = <&vreg_l1d_1p2>;
+
+	status = "okay";
+};
+
+&csiphy4_in_port {
+	csiphy4_in_ep: endpoint {
+		bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
+		clock-lanes = <0>;
+		data-lanes = <1 2 3 4>;
+		remote-endpoint = <&imx709_ep>;
+	};
+};
+
+&csiphy4_out_port {
+	csiphy4_out_ep: endpoint {
+		remote-endpoint = <&camss_csiphy4_inep>;
+	};
+};
+
+&csiphy5 {
+	vdda-0p9-supply = <&vreg_l3i_0p8>;
+	vdda-1p2-supply = <&vreg_l1d_1p2>;
+
+	status = "okay";
+};
+
+&csiphy5_in_port {
+	csiphy5_in_ep: endpoint {
+		bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
+		data-lanes = <1 2 3>;
+		remote-endpoint = <&imx906_ep>;
+	};
+};
+
+&csiphy5_out_port {
+	csiphy5_out_ep: endpoint {
+		remote-endpoint = <&camss_csiphy5_inep>;
+	};
 };
 
 /* v7.2.9 leaves the eighth GCC input empty, despite the enabled combo PHY. */
@@ -601,6 +1172,59 @@
 	};
 };
 
+&i2c9 {
+	clock-frequency = <1000000>;
+
+	status = "okay";
+
+	/* Front */
+	camera_front_vcm: actuator@c {
+		compatible = "dongwoon,dw9719";
+		reg = <0x0c>;
+		vdd-supply = <&vreg_l7m_2p8>;
+	};
+
+	camera@10 {
+		compatible = "sony,imx709";
+		reg = <0x10>;
+
+		clocks = <&cambistmclkcc CAM_BIST_MCLK_CC_MCLK4_CLK>;
+		assigned-clocks = <&cambistmclkcc CAM_BIST_MCLK_CC_MCLK4_CLK>;
+		assigned-clock-rates = <19200000>;
+
+		reset-gpios = <&tlmm 7 GPIO_ACTIVE_LOW>;
+
+		dovdd-supply = <&vreg_l5m_1p8>;
+		avdd-supply = <&vreg_l3m_2p8>;
+		dvdd-supply = <&cam_front_dvdd>;
+
+		lens-focus = <&camera_front_vcm>;
+
+		orientation = <0>;
+		rotation = <270>;
+
+		pinctrl-0 = <&cam_mclk4_default>, <&cam_front_reset_default>;
+		pinctrl-names = "default";
+
+		port {
+			imx709_ep: endpoint {
+				bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <375900000 517500000 379800000
+							      150000000>;
+				remote-endpoint = <&csiphy4_in_ep>;
+			};
+		};
+	};
+};
+
+/* OnePlus's signed VPU 4.0 firmware for SoC revision 2, from vendor's firmware/ */
+&iris {
+	firmware-name = "qcom/kaanapali/oneplus/infiniti-vendor/vpu40_2v.mbn";
+
+	status = "okay";
+};
+
 &mdss {
 	status = "okay";
 };
@@ -650,6 +1274,28 @@
 	vdds-supply = <&vreg_l3d_0p8>;
 
 	status = "okay";
+};
+
+&pmk8850_vadc {
+	pinctrl-0 = <&usb_temp_default>;
+	pinctrl-names = "default";
+
+	status = "okay";
+
+	/* USB-C connector thermistors on PMIH0108: SPMI bus 1, SID 7 */
+	channel@274a {
+		reg = <0x274a>;
+		label = "usb_temp_l";
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+	};
+
+	channel@275e {
+		reg = <0x275e>;
+		label = "usb_temp_r";
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+	};
 };
 
 &pmh0101_gpios {
@@ -830,10 +1476,63 @@
 };
 
 &tlmm {
+	cam_front_dvdd_default: cam-front-dvdd-default-state {
+		pins = "gpio6";
+		function = "gpio";
+		drive-strength = <6>;
+		bias-disable;
+	};
+
+	cam_front_reset_default: cam-front-reset-default-state {
+		pins = "gpio7";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	ir_mosi_default: ir-mosi-default-state {
+		pins = "gpio17";
+		function = "qup3_se3";
+		drive-strength = <6>;
+		bias-disable;
+	};
+
 	key_plus_default: key-plus-default-state {
 		pins = "gpio97";
 		function = "gpio";
 		drive-strength = <6>;
+		bias-disable;
+	};
+};
+
+&pmh0110_g_e0_gpios {
+	cam_uw_reset_default: cam-uw-reset-default-state {
+		pins = "gpio13";
+		function = "normal";
+		power-source = <1>;
+		bias-disable;
+	};
+
+	cam_main_reset_default: cam-main-reset-default-state {
+		pins = "gpio14";
+		function = "normal";
+		power-source = <1>;
+		bias-disable;
+	};
+};
+
+&pmh0110_i_e0_gpios {
+	cam_tele_reset_default: cam-tele-reset-default-state {
+		pins = "gpio11";
+		function = "normal";
+		power-source = <1>;
+		bias-disable;
+	};
+
+	cam_main_avdd1p8_default: cam-main-avdd1p8-default-state {
+		pins = "gpio12";
+		function = "normal";
+		power-source = <1>;
 		bias-disable;
 	};
 };
@@ -852,6 +1551,40 @@
 			"qcom/kaanapali/oneplus/infiniti/adsp_dtb.mdt";
 
 	status = "okay";
+};
+
+&remoteproc_cdsp {
+	firmware-name = "qcom/kaanapali/oneplus/infiniti/cdsp.mdt",
+			"qcom/kaanapali/oneplus/infiniti/cdsp_dtb.mdt";
+
+	status = "okay";
+};
+
+&spi16 {
+	/* Only MOSI is wired; GPIO16, 18 and 19 belong to the WCN7860 */
+	pinctrl-0 = <&ir_mosi_default>;
+
+	status = "okay";
+
+	irled@0 {
+		compatible = "ir-spi-led";
+		reg = <0>;
+		spi-max-frequency = <5000000>;
+		power-supply = <&vreg_l9b_3p2>;
+	};
+};
+
+&spmi_bus0 {
+	pmic@1 {
+		sensor@4700 {
+			compatible = "qcom,pmh0101-bcl";
+			reg = <0x4700>;
+			interrupts = <0x1 0x47 0x0 IRQ_TYPE_EDGE_RISING>,
+				     <0x1 0x47 0x1 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "max-min",
+					  "critical";
+		};
+	};
 };
 
 &spi19 {

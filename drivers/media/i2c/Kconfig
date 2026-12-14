@@ -267,6 +267,19 @@ config VIDEO_IMX335
 	  To compile this driver as a module, choose M here: the
 	  module will be called imx335.
 
+config VIDEO_IMX363
+	tristate "Sony IMX363 sensor support"
+	depends on I2C && VIDEO_DEV
+	select MEDIA_CONTROLLER
+	select V4L2_FWNODE
+	select VIDEO_V4L2_SUBDEV_API
+	select V4L2_CCI_I2C
+	help
+	  This is a Video4Linux2 sensor driver for the Sony IMX363 camera.
+	  It supports 10-bit RAW capture over a MIPI CSI-2 link and is
+	  used as the main camera on the Google Pixel 5a. Say Y or M here
+	  to enable the sensor.
+
 config VIDEO_IMX355
 	tristate "Sony IMX355 sensor support"
 	select V4L2_CCI_I2C
@@ -276,6 +289,19 @@ config VIDEO_IMX355
 
 	  To compile this driver as a module, choose M here: the
 	  module will be called imx355.
+
+config VIDEO_IMX481
+	tristate "Sony IMX481 sensor support"
+	depends on I2C && VIDEO_DEV
+	select MEDIA_CONTROLLER
+	select V4L2_FWNODE
+	select VIDEO_V4L2_SUBDEV_API
+	select V4L2_CCI_I2C
+	help
+	  This is a Video4Linux2 sensor driver for the Sony IMX481 camera.
+	  It supports 10-bit RAW capture over a MIPI CSI-2 link and is
+	  used as the ultra-wide camera on the Google Pixel 5a. Say Y or
+	  M here to enable the sensor.
 
 config VIDEO_IMX412
 	tristate "Sony IMX412 sensor support"
@@ -308,6 +334,28 @@ config VIDEO_IMX471
 
 	  To compile this driver as a module, choose M here: the
 	  module will be called imx471.
+
+config VIDEO_IMX709
+	tristate "Sony IMX709 sensor support"
+	depends on GPIOLIB
+	select V4L2_CCI_I2C
+	help
+	  This is a Video4Linux2 sensor driver for the Sony
+	  IMX709 camera.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called imx709.
+
+config VIDEO_IMX906
+	tristate "Sony IMX906 sensor support"
+	depends on GPIOLIB
+	select V4L2_CCI_I2C
+	help
+	  This is a Video4Linux2 sensor driver for the Sony
+	  IMX906 camera.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called imx906.
 
 config VIDEO_IMX678
 	tristate "Sony IMX678 sensor support"
@@ -920,6 +968,17 @@ config VIDEO_S5KJN1
 
 	  To compile this driver as a module, choose M here: the
 	  module will be called s5kjn1.
+
+config VIDEO_S5KJN5
+	tristate "Samsung S5KJN5 sensor support"
+	depends on GPIOLIB
+	select V4L2_CCI_I2C
+	help
+	  This is a V4L2 sensor driver for Samsung S5KJN5 50MP
+	  10-bit RAW MIPI CSI-2 camera sensor.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called s5kjn5.
 
 config VIDEO_SMARTSENS_CS
 	tristate "SmartSens CS-series sensor support"

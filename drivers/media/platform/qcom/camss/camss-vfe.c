@@ -22,6 +22,7 @@
 #include <media/v4l2-device.h>
 #include <media/v4l2-subdev.h>
 
+#include "camss-cdm.h"
 #include "camss-vfe.h"
 #include "camss.h"
 
@@ -847,6 +848,8 @@ int vfe_disable(struct vfe_line *line)
 
 	vfe_put_output(line);
 
+	camss_cdm_pm_put(vfe->camss->cdm);
+
 	mutex_lock(&vfe->stream_lock);
 
 	if (--vfe->stream_count == 0)
@@ -1357,7 +1360,8 @@ static void vfe_try_format(struct vfe_line *line,
 		if (i >= line->nformats)
 			fmt->code = MEDIA_BUS_FMT_UYVY8_1X16;
 
-		fmt->width = clamp_t(u32, fmt->width, 1, 8191);
+		fmt->width = clamp_t(u32, fmt->width, 1,
+				     camss_max_width(to_vfe(line)->camss));
 		fmt->height = clamp_t(u32, fmt->height, 1, 8191);
 
 		fmt->field = V4L2_FIELD_NONE;
