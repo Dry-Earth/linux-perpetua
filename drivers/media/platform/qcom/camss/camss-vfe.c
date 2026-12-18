@@ -344,12 +344,14 @@ static u32 vfe_src_pad_code(struct vfe_line *line, u32 sink_code,
 	case CAMSS_660:
 	case CAMSS_2290:
 	case CAMSS_6150:
+	case CAMSS_6225:
 	case CAMSS_6350:
 	case CAMSS_7280:
 	case CAMSS_8x96:
 	case CAMSS_8250:
 	case CAMSS_8280XP:
 	case CAMSS_8300:
+	case CAMSS_8350:
 	case CAMSS_845:
 	case CAMSS_8550:
 	case CAMSS_8650:
@@ -928,6 +930,7 @@ static int vfe_match_clock_names(struct vfe_device *vfe,
 		!strcmp(clock->name, vfe_lite_name) ||
 		!strcmp(clock->name, "vfe_lite") ||
 		!strcmp(clock->name, "camnoc_axi") ||
+		!strcmp(clock->name, "camnoc_axi_src") ||
 		!strcmp(clock->name, "camnoc_rt_axi"));
 }
 
@@ -945,6 +948,46 @@ static bool vfe_check_clock_levels(struct camss_clock *clock)
 		if (clock->freq[i])
 			return true;
 	return false;
+}
+
+/*
+ * vfe_link_pixel_rate - Pixels per second the CSI-2 link into an RDI line carries
+ * @line: VFE RDI line
+ * @bpp: bits per pixel
+ *
+ * A binning sensor reads its array (V4L2_CID_PIXEL_RATE) much faster than it
+ * sends pixels, and RDI only has to keep up with what arrives.
+ *
+ * Return the rate, or U64_MAX when it is not known
+ */
+static u64 vfe_link_pixel_rate(struct vfe_line *line, u8 bpp)
+{
+	struct media_pad *pad;
+	struct csid_device *csid;
+	bool cphy;
+	s64 link_freq;
+	u64 bits;
+
+	pad = media_pad_remote_pad_first(&line->pads[MSM_VFE_PAD_SINK]);
+	if (!pad || !is_media_entity_v4l2_subdev(pad->entity) || !bpp)
+		return U64_MAX;
+
+	csid = v4l2_get_subdevdata(media_entity_to_v4l2_subdev(pad->entity));
+	if (!csid || !csid->phy.lane_cnt)
+		return U64_MAX;
+
+	cphy = csid->phy.phy_sel == CSID_PHY_SEL_CPHY;
+	link_freq = camss_get_link_freq(&csid->subdev.entity, bpp,
+					csid->phy.lane_cnt, cphy);
+	if (link_freq <= 0)
+		return U64_MAX;
+
+	/* two bits (D-PHY) or symbols (C-PHY) per clock; 16 bits per 7 symbols */
+	bits = (u64)link_freq * 2 * csid->phy.lane_cnt;
+	if (cphy)
+		bits = div_u64(bits * 16, 7);
+
+	return div_u64(bits, bpp);
 }
 
 /*
@@ -986,7 +1029,9 @@ static int vfe_set_clock_rates(struct vfe_device *vfe)
 					bpp = camss_format_get_bpp(l->formats,
 								   l->nformats,
 								   l->fmt[MSM_VFE_PAD_SINK].code);
-					tmp = pixel_clock[j] * bpp / 64;
+					tmp = min(pixel_clock[j],
+						  vfe_link_pixel_rate(l, bpp)) *
+					      bpp / 64;
 				}
 
 				if (min_rate < tmp)
@@ -1067,7 +1112,9 @@ static int vfe_check_clock_rates(struct vfe_device *vfe)
 					bpp = camss_format_get_bpp(l->formats,
 								   l->nformats,
 								   l->fmt[MSM_VFE_PAD_SINK].code);
-					tmp = pixel_clock[j] * bpp / 64;
+					tmp = min(pixel_clock[j],
+						  vfe_link_pixel_rate(l, bpp)) *
+					      bpp / 64;
 				}
 
 				if (min_rate < tmp)
@@ -2019,6 +2066,7 @@ static int vfe_bpl_align_rdi(struct vfe_device *vfe)
 	case CAMSS_8250:
 	case CAMSS_8280XP:
 	case CAMSS_8300:
+	case CAMSS_8350:
 	case CAMSS_845:
 	case CAMSS_8550:
 	case CAMSS_8650:
@@ -2042,6 +2090,7 @@ static int vfe_bpl_align_pix(struct vfe_device *vfe)
 
 	switch (vfe->camss->res->version) {
 	case CAMSS_2290:
+	case CAMSS_6225:
 		/* The alignment/bpl depends solely on the pixel format and is
 		 * computed dynamically in camss_format_get_bpl_alignment().
 		 */

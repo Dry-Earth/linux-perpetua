@@ -737,6 +737,12 @@ void *audioreach_alloc_graph_pkt(struct q6apm *apm,
 				APM_MOD_LIST_OBJ_PSIZE(mlobj, container->num_modules);
 
 			list_for_each_entry(module, &container->modules_list, node) {
+				if (module->tplg_error) {
+					dev_err(apm->dev,
+						"graph %d: module 0x%x has rejected topology data (%d)\n",
+						info->id, module->instance_id, module->tplg_error);
+					return ERR_PTR(module->tplg_error);
+				}
 				if (module->num_connections > AR_MAX_MOD_LINKS)
 					return ERR_PTR(-EINVAL);
 				if (num_connections > INT_MAX - module->num_connections)
@@ -834,14 +840,21 @@ void *audioreach_alloc_graph_pkt(struct q6apm *apm,
 }
 EXPORT_SYMBOL_GPL(audioreach_alloc_graph_pkt);
 
-int audioreach_send_cmd_sync(struct device *dev, gpr_device_t *gdev,
-			     struct gpr_ibasic_rsp_result_t *result, struct mutex *cmd_lock,
-			     gpr_port_t *port, wait_queue_head_t *cmd_wait,
-			     const struct gpr_pkt *pkt, uint32_t rsp_opcode)
+/*
+ * As audioreach_send_cmd_sync(), and when the DSP answers with an error (the
+ * call returns -EINVAL) its status code is stored in @dsp_status, 0 otherwise.
+ */
+int audioreach_send_cmd_sync_status(struct device *dev, gpr_device_t *gdev,
+				    struct gpr_ibasic_rsp_result_t *result, struct mutex *cmd_lock,
+				    gpr_port_t *port, wait_queue_head_t *cmd_wait,
+				    const struct gpr_pkt *pkt, u32 rsp_opcode, u32 *dsp_status)
 {
 
 	const struct gpr_hdr *hdr = &pkt->hdr;
 	int rc;
+
+	if (dsp_status)
+		*dsp_status = 0;
 
 	mutex_lock(cmd_lock);
 	result->opcode = 0;
@@ -868,6 +881,8 @@ int audioreach_send_cmd_sync(struct device *dev, gpr_device_t *gdev,
 		rc = -ETIMEDOUT;
 	} else if (result->status > 0) {
 		dev_err(dev, "DSP returned error[%x] %x\n", hdr->opcode, result->status);
+		if (dsp_status)
+			*dsp_status = result->status;
 		rc = -EINVAL;
 	} else {
 		/* DSP successfully finished the command */
@@ -877,6 +892,16 @@ int audioreach_send_cmd_sync(struct device *dev, gpr_device_t *gdev,
 err:
 	mutex_unlock(cmd_lock);
 	return rc;
+}
+EXPORT_SYMBOL_GPL(audioreach_send_cmd_sync_status);
+
+int audioreach_send_cmd_sync(struct device *dev, gpr_device_t *gdev,
+			     struct gpr_ibasic_rsp_result_t *result, struct mutex *cmd_lock,
+			     gpr_port_t *port, wait_queue_head_t *cmd_wait,
+			     const struct gpr_pkt *pkt, uint32_t rsp_opcode)
+{
+	return audioreach_send_cmd_sync_status(dev, gdev, result, cmd_lock, port, cmd_wait,
+					       pkt, rsp_opcode, NULL);
 }
 EXPORT_SYMBOL_GPL(audioreach_send_cmd_sync);
 
@@ -1160,22 +1185,199 @@ static int audioreach_gapless_set_media_format(struct q6apm_graph *graph,
 					 EARLY_EOS_DELAY_MS);
 }
 
+/*
+ * An in-band APM_CMD_SET_CFG or APM_CMD_GET_CFG payload is a list of
+ * parameters: a struct apm_module_param_data header and param_size bytes, the
+ * next parameter starting at the following 8-byte boundary; the last one may
+ * end unpadded. Check that @buf is such a list, that every parameter addresses
+ * module instance @iid, has a 4-byte multiple size and fits in one in-band
+ * packet. Returns the number of parameters or -EINVAL / -E2BIG.
+ */
+int audioreach_check_param_list(const void *buf, size_t len, u32 iid)
+{
+	const size_t max = AR_INBAND_PKT_MAX_SIZE - GPR_HDR_SIZE - APM_CMD_HDR_SIZE;
+	const u8 *p = buf;
+	size_t off = 0;
+	int n = 0;
+
+	if (!len)
+		return -EINVAL;
+
+	while (off < len) {
+		const struct apm_module_param_data *param = (const void *)(p + off);
+		size_t left = len - off;
+		size_t size;
+
+		if (left < APM_MODULE_PARAM_DATA_SIZE)
+			return -EINVAL;
+
+		size = param->param_size;
+		if (param->module_instance_id != iid || !IS_ALIGNED(size, 4) ||
+		    size > left - APM_MODULE_PARAM_DATA_SIZE)
+			return -EINVAL;
+
+		if (APM_MODULE_PARAM_DATA_SIZE + size > max)
+			return -E2BIG;
+
+		n++;
+		size = APM_MODULE_PARAM_DATA_SIZE + ALIGN(size, 8);
+		if (size >= left)
+			break;
+		off += size;
+	}
+
+	return n;
+}
+
+static int audioreach_send_module_params(struct q6apm_graph *graph, const u8 *params,
+					 size_t len)
+{
+	struct gpr_pkt *pkt __free(kfree) = audioreach_alloc_apm_cmd_pkt(len, APM_CMD_SET_CFG, 0);
+	if (IS_ERR(pkt))
+		return PTR_ERR(pkt);
+
+	memcpy((void *)pkt + GPR_HDR_SIZE + APM_CMD_HDR_SIZE, params, len);
+
+	return q6apm_send_cmd_sync(graph->apm, pkt, 0);
+}
+
+static bool audioreach_param_list_has(const u8 *list, size_t len, u32 param_id)
+{
+	size_t off = 0;
+
+	while (off < len) {
+		const struct apm_module_param_data *param = (const void *)(list + off);
+
+		if (param->param_id == param_id)
+			return true;
+		off += APM_MODULE_PARAM_DATA_SIZE + ALIGN(param->param_size, 8);
+	}
+
+	return false;
+}
+
+/*
+ * Copy to @out each parameter of the checked list @list whose ID @skip has
+ * none of, padded to 8 bytes. Returns the bytes copied.
+ */
+static size_t audioreach_copy_params(u8 *out, const u8 *list, size_t len,
+				     const u8 *skip, size_t skip_len)
+{
+	size_t off = 0, n = 0;
+
+	while (off < len) {
+		const struct apm_module_param_data *param = (const void *)(list + off);
+		size_t padded = APM_MODULE_PARAM_DATA_SIZE + ALIGN(param->param_size, 8);
+
+		if (!skip || !audioreach_param_list_has(skip, skip_len, param->param_id)) {
+			memcpy(out + n, param, min(padded, len - off));
+			n += padded;
+		}
+		off += padded;
+	}
+
+	return n;
+}
+
+/*
+ * The parameters kept for a module, @kept (NULL for none), with those of
+ * @params put in: @params is a parameter list of the same instance, checked
+ * by audioreach_check_param_list(), and each of its parameters replaces those
+ * of its ID in @kept.
+ */
+struct audioreach_kept_params *audioreach_merge_params(const struct audioreach_kept_params *kept,
+						       const void *params, size_t len)
+{
+	size_t cap = (kept ? kept->len : 0) + ALIGN(len, 8);
+	struct audioreach_kept_params *out;
+	size_t n = 0;
+
+	if (cap > AR_KEPT_PARAMS_MAX)
+		return ERR_PTR(-E2BIG);
+
+	out = kzalloc(struct_size(out, data, cap), GFP_KERNEL);
+	if (!out)
+		return ERR_PTR(-ENOMEM);
+
+	if (kept)
+		n = audioreach_copy_params(out->data, kept->data, kept->len, params, len);
+	n += audioreach_copy_params(out->data + n, params, len, NULL, 0);
+	out->len = n;
+
+	return out;
+}
+
+/*
+ * Send a checked parameter list in as few APM_CMD_SET_CFG packets as fit the
+ * in-band limit, split between parameters. A list that fits one packet goes
+ * out as one.
+ */
+static int audioreach_send_param_list(struct q6apm_graph *graph, const u8 *data, size_t len)
+{
+	const size_t max = AR_INBAND_PKT_MAX_SIZE - GPR_HDR_SIZE - APM_CMD_HDR_SIZE;
+	size_t off = 0;
+	int rc;
+
+	while (off < len) {
+		size_t chunk = 0;
+
+		while (off + chunk < len) {
+			const struct apm_module_param_data *param;
+			size_t step;
+
+			param = (const void *)(data + off + chunk);
+			step = APM_MODULE_PARAM_DATA_SIZE + ALIGN(param->param_size, 8);
+
+			step = min(step, len - off - chunk);
+			if (chunk && chunk + step > max)
+				break;
+			chunk += step;
+		}
+
+		rc = audioreach_send_module_params(graph, data + off, chunk);
+		if (rc)
+			return rc;
+
+		off += chunk;
+	}
+
+	return 0;
+}
+
+/* The module's configuration from the topology, checked at load */
 static int audioreach_set_module_config(struct q6apm_graph *graph,
 					const struct audioreach_module *module,
 					const struct audioreach_module_config *cfg)
 {
-	int size = le32_to_cpu(module->data->size) - sizeof(*module->data);
-	void *p;
+	return audioreach_send_param_list(graph, (const u8 *)module->data->data,
+					  le32_to_cpu(module->data->size) - sizeof(*module->data));
+}
 
-	struct gpr_pkt *pkt __free(kfree) = audioreach_alloc_apm_cmd_pkt(size, APM_CMD_SET_CFG, 0);
-	if (IS_ERR(pkt))
-		return PTR_ERR(pkt);
+/*
+ * The parameters a module parameter control set for the module, after the
+ * topology's configuration. A list the DSP refuses leaves the module with
+ * the topology's configuration: it is logged, and the graph opens.
+ */
+static void audioreach_set_kept_params(struct q6apm_graph *graph,
+				       const struct audioreach_module *module)
+{
+	struct q6apm *apm = graph->apm;
+	struct audioreach_kept_params *kept = NULL;
+	int rc;
 
-	p = (void *)pkt + GPR_HDR_SIZE + APM_CMD_HDR_SIZE;
+	mutex_lock(&apm->lock);
+	if (module->kept)
+		kept = kmemdup(module->kept, struct_size(module->kept, data, module->kept->len),
+			       GFP_KERNEL);
+	mutex_unlock(&apm->lock);
+	if (!kept)
+		return;
 
-	memcpy(p, module->data->data, size);
-
-	return q6apm_send_cmd_sync(graph->apm, pkt, 0);
+	rc = audioreach_send_param_list(graph, kept->data, kept->len);
+	if (rc)
+		dev_warn(graph->dev, "module 0x%x: the parameters set for it were refused (%d)\n",
+			 module->instance_id, rc);
+	kfree(kept);
 }
 
 static int audioreach_mfc_set_media_format(struct q6apm_graph *graph,
@@ -2028,6 +2230,10 @@ int audioreach_set_media_format(struct q6apm_graph *graph,
 	 */
 	if (!rc && module->data && module->module_id != MODULE_ID_SMECNS_V2)
 		rc = audioreach_set_module_config(graph, module, cfg);
+
+	/* Then those a module parameter control set. */
+	if (!rc && READ_ONCE(module->kept))
+		audioreach_set_kept_params(graph, module);
 
 	return rc;
 }
